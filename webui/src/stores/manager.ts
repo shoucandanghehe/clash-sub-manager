@@ -394,15 +394,7 @@ export const useManagerStore = defineStore('manager', () => {
         configs: subscriptions.value
           .filter((subscription) => subscription.enabled)
           .map((subscription) => ({
-            name: subscription.name,
-            url: subscription.url ?? undefined,
-            content: subscription.content ?? undefined,
-            proxy: subscription.proxy,
-            headers: subscription.headers,
-            follow_redirects: subscription.follow_redirects,
-            timeout_seconds: subscription.timeout_seconds,
-            enabled: subscription.enabled,
-            excluded_node_names: subscription.excluded_node_names,
+            subscription_id: subscription.id,
           })),
         template,
       }

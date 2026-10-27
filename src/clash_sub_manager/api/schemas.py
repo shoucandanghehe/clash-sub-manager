@@ -91,12 +91,31 @@ class SubscriptionSourceInput(BaseModel):
         )
 
 
-class ConvertRequest(SubscriptionSourceInput):
+class PreviewSourceInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    content: str | None = None
+    subscription_id: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode='after')
+    def validate_source(self) -> 'PreviewSourceInput':
+        if (self.content is not None) == (self.subscription_id is not None):
+            msg = 'exactly one of content or subscription_id must be provided'
+            raise ValueError(msg)
+        if self.content is not None and not self.content.strip():
+            msg = 'content must not be empty'
+            raise ValueError(msg)
+        return self
+
+
+class ConvertRequest(PreviewSourceInput):
     template: dict[str, object] | None = None
 
 
 class MergeRequest(BaseModel):
-    configs: list[SubscriptionSourceInput] = Field(default_factory=list)
+    model_config = ConfigDict(extra='forbid')
+
+    configs: list[PreviewSourceInput] = Field(default_factory=list)
     template: dict[str, object] | None = None
 
     @model_validator(mode='after')
@@ -348,6 +367,7 @@ __all__ = [
     'MergeProfileTargetRead',
     'MergeProfileUpdate',
     'MergeRequest',
+    'PreviewSourceInput',
     'RuleSourceCreate',
     'RuleSourceRead',
     'RuleSourceUpdate',

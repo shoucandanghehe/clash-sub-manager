@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 
 import { useManagerStore } from '../stores/manager'
 
-type ConvertMode = 'content' | 'url'
+type ConvertMode = 'content' | 'subscription'
 
 const store = useManagerStore()
 const {
@@ -20,6 +20,10 @@ const {
 
 const convertMode = ref<ConvertMode>('content')
 const convertValue = ref('trojan://secret@example.com:443#Demo')
+const selectedSubscriptionId = ref<number | null>(null)
+const canConvert = computed(() => convertMode.value === 'content'
+  ? Boolean(convertValue.value.trim())
+  : selectedSubscriptionId.value !== null)
 const selectedTemplateId = ref<number | null>(null)
 
 const enabledSubscriptionCount = computed(() => {
@@ -47,14 +51,14 @@ watch(
 )
 
 async function generateConvertPreview(): Promise<void> {
-  if (!convertValue.value.trim()) {
-    return
+  if (convertMode.value === 'content') {
+    if (!convertValue.value.trim()) {
+      return
+    }
+    await store.runConvertPreview({ content: convertValue.value.trim() })
+  } else if (selectedSubscriptionId.value !== null) {
+    await store.runConvertPreview({ subscription_id: selectedSubscriptionId.value })
   }
-
-  const payload = convertMode.value === 'content'
-    ? { content: convertValue.value.trim() }
-    : { url: convertValue.value.trim() }
-  await store.runConvertPreview(payload)
 }
 
 async function generateMergePreview(): Promise<void> {
@@ -68,20 +72,30 @@ async function generateMergePreview(): Promise<void> {
       <v-card class="fill-height">
         <v-card-item>
           <v-card-title class="px-0">转换预览</v-card-title>
-          <v-card-subtitle class="px-0">快速检查单条订阅或分享链接的 Clash 输出。</v-card-subtitle>
+          <v-card-subtitle class="px-0">检查粘贴内容或已保存订阅的缓存，不拉取上游。</v-card-subtitle>
         </v-card-item>
         <v-card-text>
           <div class="d-flex flex-column ga-4">
             <v-btn-toggle v-model="convertMode" color="primary" mandatory>
               <v-btn value="content">内容</v-btn>
-              <v-btn value="url">链接</v-btn>
+              <v-btn value="subscription">已保存订阅</v-btn>
             </v-btn-toggle>
             <v-textarea
+              v-if="convertMode === 'content'"
               v-model="convertValue"
-              :label="convertMode === 'content' ? '分享链接或内联内容' : '订阅链接'"
+              label="分享链接或内联内容"
               rows="8"
             />
-            <v-btn color="primary" :disabled="busy || !convertValue.trim()" @click="generateConvertPreview">生成转换预览</v-btn>
+            <v-select
+              v-else
+              v-model="selectedSubscriptionId"
+              :items="subscriptions"
+              item-title="name"
+              item-value="id"
+              label="已保存订阅（使用缓存）"
+              clearable
+            />
+            <v-btn color="primary" :disabled="busy || !canConvert" @click="generateConvertPreview">生成转换预览</v-btn>
             <v-sheet class="preview-panel" color="surface-variant" rounded="xl">
               <pre>{{ convertPreview || '尚未生成转换预览。' }}</pre>
             </v-sheet>
@@ -94,7 +108,7 @@ async function generateMergePreview(): Promise<void> {
       <v-card class="fill-height">
         <v-card-item>
           <v-card-title class="px-0">合并预览</v-card-title>
-          <v-card-subtitle class="px-0">按当前启用订阅和指定模板生成临时结果。</v-card-subtitle>
+          <v-card-subtitle class="px-0">按当前启用订阅的缓存和指定模板生成临时结果。</v-card-subtitle>
         </v-card-item>
         <v-card-text>
           <div class="d-flex flex-column ga-4">

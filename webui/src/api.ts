@@ -158,22 +158,16 @@ export interface MergeProfileTargetPayload {
   template_id: number
 }
 
-export interface ConvertPayload {
-  url?: string
-  content?: string
+export type PreviewSourcePayload =
+  | { content: string; subscription_id?: never }
+  | { subscription_id: number; content?: never }
+
+export type ConvertPayload = PreviewSourcePayload & {
+  template?: Record<string, unknown>
 }
 
 export interface MergePayload {
-  configs: Array<{
-    url?: string
-    content?: string
-    name?: string
-    enabled?: boolean
-    proxy?: string | null
-    headers?: Record<string, string>
-    follow_redirects?: boolean
-    timeout_seconds?: number
-  }>
+  configs: PreviewSourcePayload[]
   template?: Record<string, unknown>
 }
 
