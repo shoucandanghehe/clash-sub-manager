@@ -10,7 +10,7 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.rules import RuleManager
+from ...core.rules import RuleCacheMissingError, RuleManager
 from ...core.singbox import (
     RULE_SET_VERSION,
     SING_BOX_SCHEMA_VERSIONS,
@@ -90,7 +90,11 @@ async def get_cached_rule_provider(rule_source_id: int, db: DbSession) -> PlainT
     if rule_source is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='rule source not found')
 
-    return PlainTextResponse(rule_source.content or '')
+    try:
+        content = RuleManager.cached_content(rule_source)
+    except RuleCacheMissingError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return PlainTextResponse(content)
 
 
 @router.get(
@@ -121,13 +125,11 @@ async def get_sing_box_rule_provider(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='rule source not found')
     store: SingBoxArtifactStore = request.app.state.sing_box_store
     try:
-        content = rule_source.content
-        artifact = await asyncio.to_thread(
-            SingBoxRenderer.compile_rule_set,
-            content if content and content.strip() else '[]',
-            behavior,
-        )
+        content = RuleManager.cached_content(rule_source)
+        artifact = await asyncio.to_thread(SingBoxRenderer.compile_rule_set, content, behavior)
         await asyncio.to_thread(validator.check_rule_set, artifact.content, store.root / 'tmp')
+    except RuleCacheMissingError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except SingBoxBinaryUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except (SingBoxConfigValidationError, SingBoxRenderError) as exc:
@@ -141,7 +143,10 @@ async def get_sing_box_rule_provider(
 
 @router.get('/rules')
 async def get_rules(db: DbSession, source_ids: Annotated[list[int] | None, Query()] = None) -> list[str]:
-    return await RuleManager().get_rules(db, source_ids)
+    try:
+        return await RuleManager().get_rules(db, source_ids)
+    except RuleCacheMissingError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.delete('/rule-sources/{rule_source_id}', status_code=status.HTTP_204_NO_CONTENT)

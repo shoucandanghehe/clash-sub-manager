@@ -6,7 +6,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
 
 from ..core.singbox import SING_BOX_SCHEMA_VERSIONS
-from ..models import SubscriptionConfig
 
 
 class ORMReadModel(BaseModel):
@@ -77,18 +76,6 @@ class SubscriptionSourceInput(BaseModel):
             msg = 'exactly one of url or content must be provided'
             raise ValueError(msg)
         return self
-
-    def to_subscription_config(self, name: str) -> SubscriptionConfig:
-        return SubscriptionConfig(
-            name=name,
-            url=self.url,
-            content=self.content,
-            proxy=self.proxy,
-            headers=self.headers,
-            follow_redirects=self.follow_redirects,
-            timeout_seconds=self.timeout_seconds,
-            excluded_node_names=self.excluded_node_names,
-        )
 
 
 class PreviewSourceInput(BaseModel):

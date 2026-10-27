@@ -20,6 +20,10 @@ class RuleUpdateError(RuntimeError):
     """Raised when rule-source refresh fails."""
 
 
+class RuleCacheMissingError(ValueError):
+    """Raised when a rule source has never been cached."""
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -64,7 +68,14 @@ class RuleManager:
         if not sources:
             return []
 
-        return self.merge_rule_sets(self.parse_rules(source.content or '') for source in sources)
+        return self.merge_rule_sets(self.parse_rules(self.cached_content(source)) for source in sources)
+
+    @staticmethod
+    def cached_content(source: RuleSource) -> str:
+        if source.content is None:
+            message = f'rule source {source.id} has no cached content; refresh it first'
+            raise RuleCacheMissingError(message)
+        return source.content
 
     @staticmethod
     def parse_rules(content: str) -> list[str]:
@@ -89,4 +100,4 @@ class RuleManager:
         return merged
 
 
-__all__ = ['RuleManager', 'RuleUpdateError']
+__all__ = ['RuleCacheMissingError', 'RuleManager', 'RuleUpdateError']

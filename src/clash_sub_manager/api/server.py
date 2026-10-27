@@ -1,8 +1,9 @@
 """FastAPI application wiring."""
 
+import asyncio
 import os
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .. import __version__
 from ..core.singbox import SING_BOX_113_VERSION, SING_BOX_114_VERSION, SingBoxArtifactStore, SingBoxValidator
+from ..core.updates import run_auto_updates
 from ..db import create_engine, default_db_path, default_db_url, init_db, normalize_async_db_url
 from .routes import api_router
 
@@ -36,10 +38,16 @@ def _build_lifespan(db_url: str) -> Callable[[FastAPI], AbstractAsyncContextMana
         app.state.engine = engine
         app.state.session_factory = session_factory
         await init_db(engine)
+        update_task = asyncio.create_task(run_auto_updates(session_factory), name='automatic-source-updates')
         try:
             yield
         finally:
-            await engine.dispose()
+            update_task.cancel()
+            try:
+                with suppress(asyncio.CancelledError):
+                    await update_task
+            finally:
+                await engine.dispose()
 
     return lifespan
 

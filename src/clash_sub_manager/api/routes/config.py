@@ -1,16 +1,14 @@
 """CRUD endpoints for subscriptions and templates."""
 
-from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.fetcher import SubscriptionFetcher
+from ...core.subscriptions import update_subscription_cache
 from ...db.models import CompositeTemplate, MergeProfileTarget, Subscription, Template
 from ...models import SubscriptionConfig
-from ...parsers import ProxyParser
 from ..dependencies import get_db_session
 from ..schemas import (
     SubscriptionCreate,
@@ -23,10 +21,6 @@ from ..schemas import (
 from ._db import commit_or_name_conflict
 
 router = APIRouter(tags=['config'])
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 DbSession = Annotated[AsyncSession, Depends(get_db_session)]
@@ -126,26 +120,10 @@ async def refresh_subscription(subscription_id: int, db: DbSession) -> Subscript
             detail='inline subscription cannot be refreshed',
         )
 
-    config = SubscriptionConfig.model_validate(
-        {
-            'name': subscription.name,
-            'url': subscription.url,
-            'content': None,
-            'proxy': subscription.proxy,
-            'headers': subscription.headers,
-            'follow_redirects': subscription.follow_redirects,
-            'timeout_seconds': subscription.timeout_seconds,
-            'enabled': subscription.enabled,
-        }
-    )
-    content = await SubscriptionFetcher(config).fetch()
     try:
-        ProxyParser.parse_subscription(content)
+        await update_subscription_cache(db, subscription)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
-    subscription.cached_content = content
-    subscription.last_updated_at = _utc_now()
-    await db.commit()
     await db.refresh(subscription)
     return subscription
 

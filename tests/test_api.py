@@ -767,12 +767,15 @@ def test_sing_box_client_pull_uses_cached_subscription(
         )
         assert config_response.status_code == 200
         node_outbounds = [
-            outbound for outbound in config_response.json()['outbounds'] if outbound['type'] not in {'selector', 'direct'}
+            outbound
+            for outbound in config_response.json()['outbounds']
+            if outbound['type'] not in {'selector', 'direct'}
         ]
         assert [outbound['tag'] for outbound in node_outbounds] == ['Cached']
     assert calls == 1
-    assert sing_box_client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at'] == (
-        refresh_response.json()['last_updated_at']
+    assert (
+        sing_box_client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at']
+        == (refresh_response.json()['last_updated_at'])
     )
     assert sing_box_client.get(f'/subscriptions/{empty_subscription["id"]}').json()['last_updated_at'] is None
 
@@ -905,12 +908,10 @@ def test_sing_box_target_rejects_unsupported_nodes_and_plugins(
     assert response.json()['detail'] == expected_detail
 
 
-@pytest.mark.parametrize('content', [None, '', ' \n', "payload:\n  - '+.first.example'\n"])
 @pytest.mark.parametrize('compatibility_version', ['1.13.14', '1.14.3'])
 def test_sing_box_rule_set_urls_preserve_versioned_update_contract(
     sing_box_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
-    content: str | None,
     compatibility_version: str,
 ) -> None:
     async def fail_fetch(_manager: RuleManager, _url: str) -> str:
@@ -924,7 +925,7 @@ def test_sing_box_rule_set_urls_preserve_versioned_update_contract(
             'name': 'digest-rules',
             'url': 'https://example.com/digest-rules.txt',
             'auto_update': True,
-            'content': content,
+            'content': "payload:\n  - '+.first.example'\n",
         },
     ).json()
     template_document = _minimal_sing_box_template()
@@ -945,8 +946,7 @@ def test_sing_box_rule_set_urls_preserve_versioned_update_contract(
     first_config = sing_box_client.get(config_url, params={'compat': compatibility_version}).json()
     first_url = first_config['route']['rule_set'][0]['url']
     first_content = sing_box_client.get(first_url).json()
-    expected_rules = [{'domain_suffix': ['first.example']}] if content and content.strip() else []
-    assert first_content == {'version': 4, 'rules': expected_rules}
+    assert first_content == {'version': 4, 'rules': [{'domain_suffix': ['first.example']}]}
 
     update_response = sing_box_client.put(
         f'/rule-sources/{rule_source["id"]}',
@@ -968,6 +968,14 @@ def test_sing_box_rule_set_urls_preserve_versioned_update_contract(
         assert first_url == second_url
     assert sing_box_client.get(second_url).json() == updated_content
     assert sing_box_client.get(f'/rule-sources/{rule_source["id"]}').json()['last_updated_at'] is None
+
+    cleared = sing_box_client.put(f'/rule-sources/{rule_source["id"]}', json={'content': None})
+    assert cleared.status_code == 200
+    uncached_config = sing_box_client.get(config_url, params={'compat': compatibility_version})
+    assert uncached_config.status_code == 409
+    assert (
+        uncached_config.json()['detail'] == f'rule source {rule_source["id"]} has no cached content; refresh it first'
+    )
 
 
 @pytest.mark.parametrize('auto_update', [False, True])
@@ -998,11 +1006,16 @@ def test_sing_box_rule_provider_reads_cache_only(
         },
     ).json()
     url = f'/api/v1/sing-box/rule-providers/{source["id"]}/domain.json?compat=1.14.3'
-    expected_rules = [{'domain_suffix': ['cached.example']}] if content and content.strip() else []
     for _ in range(2):
         response = sing_box_client.get(url)
-        assert response.status_code == 200
-        assert response.json() == {'version': 4, 'rules': expected_rules}
+        if content is None:
+            assert response.status_code == 409
+            assert response.json()['detail'] == f'rule source {source["id"]} has no cached content; refresh it first'
+        elif not content.strip():
+            assert response.status_code == 422
+        else:
+            assert response.status_code == 200
+            assert response.json() == {'version': 4, 'rules': [{'domain_suffix': ['cached.example']}]}
     assert calls == 0
     assert sing_box_client.get(f'/rule-sources/{source["id"]}').json()['last_updated_at'] is None
 

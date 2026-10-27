@@ -105,11 +105,16 @@ def test_rule_reads_use_cache_only(
 
     for _ in range(2):
         cached_response = client.get(f'/rule-providers/{source_id}')
-        assert cached_response.status_code == 200
-        assert cached_response.text == (content or '')
-        expected_rules = ['DOMAIN,example.com,DIRECT'] if content and content.strip() else []
-        assert client.get('/rules').json() == expected_rules
-        assert client.get('/rules', params={'source_ids': source_id}).json() == expected_rules
+        rules_response = client.get('/rules')
+        selected_response = client.get('/rules', params={'source_ids': source_id})
+        if content is None:
+            assert cached_response.status_code == rules_response.status_code == selected_response.status_code == 409
+            assert rules_response.json()['detail'] == f'rule source {source_id} has no cached content; refresh it first'
+        else:
+            assert cached_response.status_code == rules_response.status_code == selected_response.status_code == 200
+            assert cached_response.text == content
+            expected_rules = ['DOMAIN,example.com,DIRECT'] if content.strip() else []
+            assert rules_response.json() == selected_response.json() == expected_rules
     assert client.get(f'/rule-sources/{source_id}').json()['last_updated_at'] is None
 
 
@@ -121,7 +126,9 @@ def test_rule_update_api_and_get_rules(
     *,
     auto_update: bool,
 ) -> None:
-    create_response = client.post('/rule-sources', json={'name': 'rules', 'url': rule_server, 'auto_update': auto_update})
+    create_response = client.post(
+        '/rule-sources', json={'name': 'rules', 'url': rule_server, 'auto_update': auto_update}
+    )
     assert create_response.status_code == 201
     assert create_response.json()['last_updated_at'] is None
     source_id = create_response.json()['id']

@@ -13,6 +13,7 @@ from sqlalchemy.orm import selectinload
 
 from ...core.composer import TemplateComposer
 from ...core.merger import SubscriptionMerger
+from ...core.rules import RuleCacheMissingError, RuleManager
 from ...core.singbox import (
     RULE_SET_VERSION,
     SING_BOX_113_VERSION,
@@ -377,8 +378,7 @@ async def _resolve_sing_box_rule_sources(
         raise SingBoxRenderError(message)
     contents: dict[str, CachedRuleSource] = {}
     for name, source in source_by_name.items():
-        content = source.content
-        contents[name] = CachedRuleSource(source.id, content if content and content.strip() else '[]')
+        contents[name] = CachedRuleSource(source.id, RuleManager.cached_content(source))
     return contents
 
 
@@ -452,6 +452,8 @@ async def get_sing_box_profile_config(
 
     try:
         result = await _render_sing_box_profile(merge_profile, binding, request, db)
+    except RuleCacheMissingError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except SingBoxBinaryUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except (SingBoxConfigValidationError, SingBoxRenderError, TypeError, ValueError) as exc:
