@@ -64,13 +64,7 @@ class RuleManager:
         if not sources:
             return []
 
-        contents: list[str] = []
-        for source in sources:
-            if source.auto_update or source.content is None:
-                contents.append(await self.update_rule_source(session, source))
-            else:
-                contents.append(source.content)
-        return self.merge_rule_sets(self.parse_rules(content) for content in contents)
+        return self.merge_rule_sets(self.parse_rules(source.content or '') for source in sources)
 
     @staticmethod
     def parse_rules(content: str) -> list[str]:

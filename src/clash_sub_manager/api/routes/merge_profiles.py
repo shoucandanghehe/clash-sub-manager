@@ -3,7 +3,6 @@
 import asyncio
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Annotated
 
 import yaml
@@ -13,9 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ...core.composer import TemplateComposer
-from ...core.fetcher import SubscriptionFetcher, SubscriptionFetchError
 from ...core.merger import SubscriptionMerger
-from ...core.rules import RuleManager, RuleUpdateError
 from ...core.singbox import (
     RULE_SET_VERSION,
     SING_BOX_113_VERSION,
@@ -29,9 +26,9 @@ from ...core.singbox import (
     SingBoxRenderResult,
     SingBoxValidator,
 )
+from ...core.subscriptions import cached_subscription_config
 from ...core.template import TemplateProcessor
 from ...db import CompositeTemplate, MergeProfile, MergeProfileTarget, RuleSource, Subscription, Template
-from ...models import SubscriptionConfig
 from ..dependencies import get_db_session
 from ..schemas import (
     MergeProfileCreate,
@@ -57,10 +54,6 @@ _SHA256_HEX_LENGTH = 64
 class CachedRuleSource:
     id: int
     content: str
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 async def _get_template_or_404(db: AsyncSession, template_id: int | None) -> Template | None:
@@ -123,8 +116,6 @@ async def _build_merge_profile_document(
     merge_profile: MergeProfile,
     request: Request,
     db: AsyncSession,
-    *,
-    refresh_remote: bool,
 ) -> dict[str, object]:
     template = None
     source_content = (
@@ -140,51 +131,17 @@ async def _build_merge_profile_document(
             yaml.safe_load(source_content),
             rule_provider_urls=rule_provider_urls,
         )
-    resolved_configs = await _resolve_merge_profile_configs(merge_profile, db, refresh_remote=refresh_remote)
-    return await SubscriptionMerger(resolved_configs, allow_empty=not refresh_remote).merge(template)
-
-
-async def _resolve_merge_profile_configs(
-    merge_profile: MergeProfile,
-    db: AsyncSession,
-    *,
-    refresh_remote: bool,
-) -> list[SubscriptionConfig]:
-    resolved_subscriptions = await asyncio.gather(
-        *(
-            _resolve_subscription_config(subscription, refresh_remote=refresh_remote)
-            for subscription in merge_profile.subscriptions
-        )
-    )
-    configs = [config for config, _ in resolved_subscriptions]
-
-    refreshed_at = _utc_now()
-    cache_changed = False
-    for subscription, (_, fetched_content) in zip(merge_profile.subscriptions, resolved_subscriptions, strict=True):
-        if fetched_content is None:
-            continue
-        subscription.cached_content = fetched_content
-        subscription.last_updated_at = refreshed_at
-        cache_changed = True
-    if cache_changed:
-        await db.commit()
-    return configs
+    configs = [cached_subscription_config(subscription) for subscription in merge_profile.subscriptions]
+    return await SubscriptionMerger(configs, allow_empty=True).merge(template)
 
 
 async def _render_merge_profile_content(
     merge_profile: MergeProfile,
     request: Request,
     db: AsyncSession,
-    *,
-    refresh_remote: bool,
 ) -> str:
     try:
-        document = await _build_merge_profile_document(
-            merge_profile,
-            request,
-            db,
-            refresh_remote=refresh_remote,
-        )
+        document = await _build_merge_profile_document(merge_profile, request, db)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     return TemplateComposer.render_document(document)
@@ -220,68 +177,6 @@ def _serialize_merge_profile(merge_profile: MergeProfile) -> MergeProfileRead:
         ),
         subscriptions=[SubscriptionSummaryRead.model_validate(subscription) for subscription in ordered_subscriptions],
     )
-
-
-def _to_subscription_config(subscription: Subscription) -> SubscriptionConfig:
-    return SubscriptionConfig.model_validate(
-        {
-            'name': subscription.name,
-            'url': subscription.url,
-            'content': subscription.content,
-            'proxy': subscription.proxy,
-            'headers': subscription.headers,
-            'follow_redirects': subscription.follow_redirects,
-            'timeout_seconds': subscription.timeout_seconds,
-            'enabled': subscription.enabled,
-            'excluded_node_names': subscription.excluded_node_names,
-        }
-    )
-
-
-def _to_inline_subscription_config(config: SubscriptionConfig, content: str) -> SubscriptionConfig:
-    if not content.strip():
-        msg = f'subscription {config.name!r} content must not be empty'
-        raise ValueError(msg)
-    return SubscriptionConfig(
-        name=config.name,
-        content=content,
-        proxy=config.proxy,
-        headers=config.headers,
-        follow_redirects=config.follow_redirects,
-        timeout_seconds=config.timeout_seconds,
-        enabled=config.enabled,
-        excluded_node_names=config.excluded_node_names,
-    )
-
-
-async def _resolve_subscription_config(
-    subscription: Subscription,
-    *,
-    refresh_remote: bool,
-) -> tuple[SubscriptionConfig, str | None]:
-    config = _to_subscription_config(subscription)
-    if not config.enabled or config.content is not None:
-        return config, None
-    if not refresh_remote:
-        cached_content = subscription.cached_content
-        if cached_content is None or not cached_content.strip():
-            return config.model_copy(update={'enabled': False}), None
-        return _to_inline_subscription_config(config, cached_content), None
-
-    try:
-        fetched_content = await SubscriptionFetcher(config).fetch()
-    except SubscriptionFetchError:
-        if subscription.cached_content is None:
-            raise
-        return _to_inline_subscription_config(config, subscription.cached_content), None
-
-    if not fetched_content.strip():
-        if subscription.cached_content is None:
-            msg = f'subscription {config.name!r} content must not be empty'
-            raise ValueError(msg)
-        return _to_inline_subscription_config(config, subscription.cached_content), None
-
-    return _to_inline_subscription_config(config, fetched_content), fetched_content
 
 
 async def _apply_template_source(
@@ -483,9 +378,7 @@ async def _resolve_sing_box_rule_sources(
     contents: dict[str, CachedRuleSource] = {}
     for name, source in source_by_name.items():
         content = source.content
-        if content is None:
-            content = await RuleManager().update_rule_source(db, source)
-        contents[name] = CachedRuleSource(source.id, content)
+        contents[name] = CachedRuleSource(source.id, content if content and content.strip() else '[]')
     return contents
 
 
@@ -504,7 +397,7 @@ async def _render_sing_box_profile(
     renderer = SingBoxRenderer()
     specs = renderer.required_rule_sources(binding.template.content)
     sources = await _resolve_sing_box_rule_sources(specs, db)
-    configs = await _resolve_merge_profile_configs(merge_profile, db, refresh_remote=False)
+    configs = [cached_subscription_config(subscription) for subscription in merge_profile.subscriptions]
     resolution = await SubscriptionMerger(configs, allow_empty=True).resolve()
 
     def rule_set_url(spec: RuleSetSourceSpec, digest: str) -> str:
@@ -561,8 +454,6 @@ async def get_sing_box_profile_config(
         result = await _render_sing_box_profile(merge_profile, binding, request, db)
     except SingBoxBinaryUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except RuleUpdateError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except (SingBoxConfigValidationError, SingBoxRenderError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     response_headers = {
@@ -605,7 +496,7 @@ async def get_merge_profile_config(profile_name: str, request: Request, db: DbSe
     merge_profile = (await db.scalars(statement)).one_or_none()
     if merge_profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='merge profile not found')
-    content = await _render_merge_profile_content(merge_profile, request, db, refresh_remote=False)
+    content = await _render_merge_profile_content(merge_profile, request, db)
     return Response(content=content, media_type='application/yaml')
 
 
@@ -621,5 +512,5 @@ async def delete_merge_profile(profile_id: int, db: DbSession) -> Response:
 @router.post('/merge-profiles/{profile_id}/generate')
 async def generate_merge_profile(profile_id: int, request: Request, db: DbSession) -> YamlPreviewRead:
     merge_profile = await _get_merge_profile_or_404(profile_id, db)
-    content = await _render_merge_profile_content(merge_profile, request, db, refresh_remote=True)
+    content = await _render_merge_profile_content(merge_profile, request, db)
     return YamlPreviewRead(content=content)

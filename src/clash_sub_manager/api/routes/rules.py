@@ -10,7 +10,7 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ...core.rules import RuleManager, RuleUpdateError
+from ...core.rules import RuleManager
 from ...core.singbox import (
     RULE_SET_VERSION,
     SING_BOX_SCHEMA_VERSIONS,
@@ -90,10 +90,7 @@ async def get_cached_rule_provider(rule_source_id: int, db: DbSession) -> PlainT
     if rule_source is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='rule source not found')
 
-    content = rule_source.content
-    if rule_source.auto_update or content is None:
-        content = await RuleManager().update_rule_source(db, rule_source)
-    return PlainTextResponse(content)
+    return PlainTextResponse(rule_source.content or '')
 
 
 @router.get(
@@ -125,12 +122,12 @@ async def get_sing_box_rule_provider(
     store: SingBoxArtifactStore = request.app.state.sing_box_store
     try:
         content = rule_source.content
-        if rule_source.auto_update or content is None:
-            content = await RuleManager().update_rule_source(db, rule_source)
-        artifact = await asyncio.to_thread(SingBoxRenderer.compile_rule_set, content, behavior)
+        artifact = await asyncio.to_thread(
+            SingBoxRenderer.compile_rule_set,
+            content if content and content.strip() else '[]',
+            behavior,
+        )
         await asyncio.to_thread(validator.check_rule_set, artifact.content, store.root / 'tmp')
-    except RuleUpdateError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     except SingBoxBinaryUnavailableError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except (SingBoxConfigValidationError, SingBoxRenderError) as exc:

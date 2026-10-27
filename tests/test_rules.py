@@ -77,26 +77,51 @@ async def test_rule_manager_updates_rule_source(monkeypatch: pytest.MonkeyPatch,
         await engine.dispose()
 
 
-def test_cached_rule_provider_endpoint_returns_cached_content(client: TestClient) -> None:
+@pytest.mark.parametrize('auto_update', [False, True])
+@pytest.mark.parametrize('content', [None, '', ' \n', 'DOMAIN,example.com,DIRECT\n'])
+def test_rule_reads_use_cache_only(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str | None,
+    *,
+    auto_update: bool,
+) -> None:
+    async def fail_fetch(_manager: RuleManager, _url: str) -> str:
+        message = 'rule reads must not fetch upstream'
+        raise AssertionError(message)
+
+    monkeypatch.setattr(RuleManager, 'fetch_remote_content', fail_fetch)
     create_response = client.post(
         '/rule-sources',
         json={
             'name': 'applications',
             'url': 'https://example.com/applications.txt',
-            'auto_update': False,
-            'content': 'DOMAIN,example.com,DIRECT\n',
+            'auto_update': auto_update,
+            'content': content,
         },
     )
     assert create_response.status_code == 201
     source_id = create_response.json()['id']
 
-    cached_response = client.get(f'/rule-providers/{source_id}')
-    assert cached_response.status_code == 200
-    assert cached_response.text == 'DOMAIN,example.com,DIRECT\n'
+    for _ in range(2):
+        cached_response = client.get(f'/rule-providers/{source_id}')
+        assert cached_response.status_code == 200
+        assert cached_response.text == (content or '')
+        expected_rules = ['DOMAIN,example.com,DIRECT'] if content and content.strip() else []
+        assert client.get('/rules').json() == expected_rules
+        assert client.get('/rules', params={'source_ids': source_id}).json() == expected_rules
+    assert client.get(f'/rule-sources/{source_id}').json()['last_updated_at'] is None
 
 
-def test_rule_update_api_and_get_rules(client: TestClient, rule_server: str) -> None:
-    create_response = client.post('/rule-sources', json={'name': 'rules', 'url': rule_server, 'auto_update': False})
+@pytest.mark.parametrize('auto_update', [False, True])
+def test_rule_update_api_and_get_rules(
+    client: TestClient,
+    rule_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    auto_update: bool,
+) -> None:
+    create_response = client.post('/rule-sources', json={'name': 'rules', 'url': rule_server, 'auto_update': auto_update})
     assert create_response.status_code == 201
     assert create_response.json()['last_updated_at'] is None
     source_id = create_response.json()['id']
@@ -107,11 +132,20 @@ def test_rule_update_api_and_get_rules(client: TestClient, rule_server: str) -> 
 
     source_response = client.get(f'/rule-sources/{source_id}')
     assert source_response.status_code == 200
-    assert source_response.json()['last_updated_at'] is not None
+    refreshed_at = source_response.json()['last_updated_at']
+    assert refreshed_at is not None
 
-    rules_response = client.get('/rules')
-    assert rules_response.status_code == 200
-    assert rules_response.json() == ['MATCH,DIRECT', 'DOMAIN,example.com,Proxy']
+    async def fail_fetch(_manager: RuleManager, _url: str) -> str:
+        message = 'rule reads must reuse the manually refreshed cache'
+        raise AssertionError(message)
+
+    monkeypatch.setattr(RuleManager, 'fetch_remote_content', fail_fetch)
+    for _ in range(2):
+        rules_response = client.get('/rules')
+        assert rules_response.status_code == 200
+        assert rules_response.json() == ['MATCH,DIRECT', 'DOMAIN,example.com,Proxy']
+        assert client.get(f'/rule-providers/{source_id}').text == update_response.json()
+    assert client.get(f'/rule-sources/{source_id}').json()['last_updated_at'] == refreshed_at
 
     url_update_response = client.put(f'/rule-sources/{source_id}', json={'url': 'https://example.com/new-rules.txt'})
     assert url_update_response.status_code == 200

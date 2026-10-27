@@ -216,7 +216,8 @@ def test_subscription_manual_update_records_timestamp_and_cache(
     assert generate_response.status_code == 200
     rendered = yaml.safe_load(generate_response.json()['content'])
     assert [proxy['name'] for proxy in rendered['proxies']] == ['Manual']
-    assert calls == 2
+    assert calls == 1
+    assert client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at'] == refreshed['last_updated_at']
 
 
 def test_subscription_manual_update_rejects_unparseable_content(
@@ -759,17 +760,21 @@ def test_sing_box_client_pull_uses_cached_subscription(
     )
     assert binding_response.status_code == 200
 
-    config_response = sing_box_client.get(
-        f'/api/v1/merge-profiles/{profile["public_id"]}/targets/sing-box/config.json',
-        params={'compat': '1.13.14'},
-    )
-
-    assert config_response.status_code == 200
-    node_outbounds = [
-        outbound for outbound in config_response.json()['outbounds'] if outbound['type'] not in {'selector', 'direct'}
-    ]
-    assert [outbound['tag'] for outbound in node_outbounds] == ['Cached']
+    for _ in range(2):
+        config_response = sing_box_client.get(
+            f'/api/v1/merge-profiles/{profile["public_id"]}/targets/sing-box/config.json',
+            params={'compat': '1.13.14'},
+        )
+        assert config_response.status_code == 200
+        node_outbounds = [
+            outbound for outbound in config_response.json()['outbounds'] if outbound['type'] not in {'selector', 'direct'}
+        ]
+        assert [outbound['tag'] for outbound in node_outbounds] == ['Cached']
     assert calls == 1
+    assert sing_box_client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at'] == (
+        refresh_response.json()['last_updated_at']
+    )
+    assert sing_box_client.get(f'/subscriptions/{empty_subscription["id"]}').json()['last_updated_at'] is None
 
 
 def test_exact_subscription_node_exclusions_apply_to_both_targets(sing_box_client: TestClient) -> None:
@@ -900,18 +905,26 @@ def test_sing_box_target_rejects_unsupported_nodes_and_plugins(
     assert response.json()['detail'] == expected_detail
 
 
+@pytest.mark.parametrize('content', [None, '', ' \n', "payload:\n  - '+.first.example'\n"])
 @pytest.mark.parametrize('compatibility_version', ['1.13.14', '1.14.3'])
 def test_sing_box_rule_set_urls_preserve_versioned_update_contract(
     sing_box_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str | None,
     compatibility_version: str,
 ) -> None:
+    async def fail_fetch(_manager: RuleManager, _url: str) -> str:
+        message = 'sing-box configuration and rule-set reads must not fetch upstream'
+        raise AssertionError(message)
+
+    monkeypatch.setattr(RuleManager, 'fetch_remote_content', fail_fetch)
     rule_source = sing_box_client.post(
         '/rule-sources',
         json={
             'name': 'digest-rules',
             'url': 'https://example.com/digest-rules.txt',
-            'auto_update': False,
-            'content': "payload:\n  - '+.first.example'\n",
+            'auto_update': True,
+            'content': content,
         },
     ).json()
     template_document = _minimal_sing_box_template()
@@ -932,6 +945,8 @@ def test_sing_box_rule_set_urls_preserve_versioned_update_contract(
     first_config = sing_box_client.get(config_url, params={'compat': compatibility_version}).json()
     first_url = first_config['route']['rule_set'][0]['url']
     first_content = sing_box_client.get(first_url).json()
+    expected_rules = [{'domain_suffix': ['first.example']}] if content and content.strip() else []
+    assert first_content == {'version': 4, 'rules': expected_rules}
 
     update_response = sing_box_client.put(
         f'/rule-sources/{rule_source["id"]}',
@@ -952,12 +967,15 @@ def test_sing_box_rule_set_urls_preserve_versioned_update_contract(
     else:
         assert first_url == second_url
     assert sing_box_client.get(second_url).json() == updated_content
+    assert sing_box_client.get(f'/rule-sources/{rule_source["id"]}').json()['last_updated_at'] is None
 
 
 @pytest.mark.parametrize('auto_update', [False, True])
-def test_sing_box_rule_provider_preserves_source_refresh_policy(
+@pytest.mark.parametrize('content', [None, '', ' \n', "payload:\n  - '+.cached.example'\n"])
+def test_sing_box_rule_provider_reads_cache_only(
     sing_box_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    content: str | None,
     *,
     auto_update: bool,
 ) -> None:
@@ -967,7 +985,7 @@ def test_sing_box_rule_provider_preserves_source_refresh_policy(
         nonlocal calls
         assert url == 'https://example.com/live-rules'
         calls += 1
-        return f"payload:\n  - '+.fresh-{calls}.example'\n"
+        return "payload:\n  - '+.fresh.example'\n"
 
     monkeypatch.setattr(RuleManager, 'fetch_remote_content', fake_fetch)
     source = sing_box_client.post(
@@ -976,16 +994,28 @@ def test_sing_box_rule_provider_preserves_source_refresh_policy(
             'name': 'live-rules',
             'url': 'https://example.com/live-rules',
             'auto_update': auto_update,
-            'content': "payload:\n  - '+.cached.example'\n",
+            'content': content,
         },
     ).json()
     url = f'/api/v1/sing-box/rule-providers/{source["id"]}/domain.json?compat=1.14.3'
-    for request_number in (1, 2):
+    expected_rules = [{'domain_suffix': ['cached.example']}] if content and content.strip() else []
+    for _ in range(2):
         response = sing_box_client.get(url)
         assert response.status_code == 200
-        expected_domain = f'fresh-{request_number}.example' if auto_update else 'cached.example'
-        assert response.json() == {'version': 4, 'rules': [{'domain_suffix': [expected_domain]}]}
-    assert calls == (2 if auto_update else 0)
+        assert response.json() == {'version': 4, 'rules': expected_rules}
+    assert calls == 0
+    assert sing_box_client.get(f'/rule-sources/{source["id"]}').json()['last_updated_at'] is None
+
+    assert sing_box_client.post(f'/rule-sources/{source["id"]}/update').status_code == 200
+    refreshed_at = sing_box_client.get(f'/rule-sources/{source["id"]}').json()['last_updated_at']
+    assert refreshed_at is not None
+    for _ in range(2):
+        assert sing_box_client.get(url).json() == {
+            'version': 4,
+            'rules': [{'domain_suffix': ['fresh.example']}],
+        }
+    assert calls == 1
+    assert sing_box_client.get(f'/rule-sources/{source["id"]}').json()['last_updated_at'] == refreshed_at
 
 
 def test_merge_profile_crud_and_generate(client: TestClient) -> None:
@@ -1081,7 +1111,79 @@ def test_merge_profile_crud_and_generate(client: TestClient) -> None:
     assert delete_response.status_code == 204
 
 
-def test_merge_profile_uses_cached_subscription_when_remote_refresh_fails(
+def test_merge_profile_generation_and_client_pull_read_cache_only(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    async def fake_fetch(self: SubscriptionFetcher) -> str:
+        nonlocal calls
+        if self.config.content is not None:
+            return self.config.content
+        calls += 1
+        return 'trojan://secret@example.com:443#Cached'
+
+    monkeypatch.setattr(SubscriptionFetcher, 'fetch', fake_fetch)
+    subscription = client.post(
+        '/subscriptions',
+        json={'name': 'remote', 'url': 'https://example.com/sub'},
+    ).json()
+    refresh_response = client.post(f'/subscriptions/{subscription["id"]}/update')
+    assert refresh_response.status_code == 200
+    refreshed_at = refresh_response.json()['last_updated_at']
+    assert refreshed_at is not None
+    profile = client.post(
+        '/merge-profiles',
+        json={'name': 'cached-profile', 'subscription_ids': [subscription['id']]},
+    ).json()
+
+    for _ in range(2):
+        generate_response = client.post(f'/merge-profiles/{profile["id"]}/generate')
+        assert generate_response.status_code == 200
+        generated = yaml.safe_load(generate_response.json()['content'])
+        assert [proxy['name'] for proxy in generated['proxies']] == ['Cached']
+        client_pull = client.get('/merge-profiles/by-name/cached-profile/config')
+        assert client_pull.status_code == 200
+        assert [proxy['name'] for proxy in yaml.safe_load(client_pull.text)['proxies']] == ['Cached']
+    assert calls == 1
+    assert client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at'] == refreshed_at
+
+
+def test_generation_and_client_pull_ignore_remote_subscription_without_cache(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fail_fetch(self: SubscriptionFetcher) -> str:
+        if self.config.content is not None:
+            return self.config.content
+        message = f'unexpected remote fetch for {self.config.name!r}'
+        raise AssertionError(message)
+
+    monkeypatch.setattr(SubscriptionFetcher, 'fetch', fail_fetch)
+    subscription = client.post(
+        '/subscriptions',
+        json={'name': 'empty-remote', 'url': 'https://example.com/sub'},
+    ).json()
+    profile_response = client.post(
+        '/merge-profiles',
+        json={'name': 'empty-cache-profile', 'subscription_ids': [subscription['id']]},
+    )
+    assert profile_response.status_code == 201
+
+    for _ in range(2):
+        response = client.get('/merge-profiles/by-name/empty-cache-profile/config')
+        assert response.status_code == 200
+        rendered = yaml.safe_load(response.text)
+        assert rendered['proxies'] == []
+        assert rendered['proxy-groups'][0]['proxies'] == ['DIRECT']
+        generated = client.post(f'/merge-profiles/{profile_response.json()["id"]}/generate')
+        assert generated.status_code == 200
+        assert yaml.safe_load(generated.json()['content'])['proxies'] == []
+    assert client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at'] is None
+
+
+def test_failed_manual_refresh_preserves_cached_subscription(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1098,72 +1200,26 @@ def test_merge_profile_uses_cached_subscription_when_remote_refresh_fails(
         raise SubscriptionFetchError(message)
 
     monkeypatch.setattr(SubscriptionFetcher, 'fetch', fake_fetch)
-
-    subscription_response = client.post(
-        '/subscriptions',
-        json={'name': 'remote', 'url': 'https://example.com/sub'},
-    )
-    assert subscription_response.status_code == 201
-
-    profile_response = client.post(
-        '/merge-profiles',
-        json={
-            'name': 'cached-profile',
-            'subscription_ids': [subscription_response.json()['id']],
-        },
-    )
-    assert profile_response.status_code == 201
-    profile_id = profile_response.json()['id']
-
-    first_generate = client.post(f'/merge-profiles/{profile_id}/generate')
-    assert first_generate.status_code == 200
-    first_rendered = yaml.safe_load(first_generate.json()['content'])
-    assert [proxy['name'] for proxy in first_rendered['proxies']] == ['Cached']
-
-    client_pull = client.get('/merge-profiles/by-name/cached-profile/config')
-    assert client_pull.status_code == 200
-    pulled = yaml.safe_load(client_pull.text)
-    assert [proxy['name'] for proxy in pulled['proxies']] == ['Cached']
-    assert calls == 1
-
-    try:
-        second_generate = client.post(f'/merge-profiles/{profile_id}/generate')
-    except SubscriptionFetchError:
-        pytest.fail('expected cached subscription content to be used when refresh fails')
-
-    assert second_generate.status_code == 200
-    second_rendered = yaml.safe_load(second_generate.json()['content'])
-    assert [proxy['name'] for proxy in second_rendered['proxies']] == ['Cached']
-    assert calls == 2
-
-
-def test_client_pull_ignores_remote_subscription_without_cache(
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fail_fetch(self: SubscriptionFetcher) -> str:
-        pytest.fail(f'unexpected remote fetch for {self.config.name!r}')
-
-    monkeypatch.setattr(SubscriptionFetcher, 'fetch', fail_fetch)
     subscription = client.post(
         '/subscriptions',
-        json={'name': 'empty-remote', 'url': 'https://example.com/sub'},
+        json={'name': 'remote-failure', 'url': 'https://example.com/sub'},
     ).json()
-    profile_response = client.post(
+    refreshed = client.post(f'/subscriptions/{subscription["id"]}/update').json()
+    profile = client.post(
         '/merge-profiles',
-        json={'name': 'empty-cache-profile', 'subscription_ids': [subscription['id']]},
-    )
-    assert profile_response.status_code == 201
+        json={'name': 'cached-failure-profile', 'subscription_ids': [subscription['id']]},
+    ).json()
 
-    response = client.get('/merge-profiles/by-name/empty-cache-profile/config')
-
+    with pytest.raises(SubscriptionFetchError):
+        client.post(f'/subscriptions/{subscription["id"]}/update')
+    response = client.post(f'/merge-profiles/{profile["id"]}/generate')
     assert response.status_code == 200
-    rendered = yaml.safe_load(response.text)
-    assert rendered['proxies'] == []
-    assert rendered['proxy-groups'][0]['proxies'] == ['DIRECT']
+    assert [proxy['name'] for proxy in yaml.safe_load(response.json()['content'])['proxies']] == ['Cached']
+    assert calls == 2
+    assert client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at'] == refreshed['last_updated_at']
 
 
-def test_merge_profile_uses_cached_subscription_when_remote_refresh_is_empty(
+def test_empty_manual_refresh_preserves_cached_subscription(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1174,67 +1230,26 @@ def test_merge_profile_uses_cached_subscription_when_remote_refresh_is_empty(
         if self.config.content is not None:
             return self.config.content
         calls += 1
-        if calls == 1:
-            return 'trojan://secret@example.com:443#Cached'
-        return '  \n'
+        return 'trojan://secret@example.com:443#Cached' if calls == 1 else ' \n'
 
     monkeypatch.setattr(SubscriptionFetcher, 'fetch', fake_fetch)
-
-    subscription_response = client.post(
+    subscription = client.post(
         '/subscriptions',
         json={'name': 'remote-empty', 'url': 'https://example.com/sub'},
-    )
-    assert subscription_response.status_code == 201
-    profile_response = client.post(
+    ).json()
+    refreshed = client.post(f'/subscriptions/{subscription["id"]}/update').json()
+    profile = client.post(
         '/merge-profiles',
-        json={
-            'name': 'cached-empty-profile',
-            'subscription_ids': [subscription_response.json()['id']],
-        },
-    )
-    assert profile_response.status_code == 201
-    profile_id = profile_response.json()['id']
-
-    first_generate = client.post(f'/merge-profiles/{profile_id}/generate')
-    assert first_generate.status_code == 200
-
-    second_generate = client.post(f'/merge-profiles/{profile_id}/generate')
-
-    assert second_generate.status_code == 200
-    rendered = yaml.safe_load(second_generate.json()['content'])
-    assert [proxy['name'] for proxy in rendered['proxies']] == ['Cached']
+        json={'name': 'cached-empty-profile', 'subscription_ids': [subscription['id']]},
+    ).json()
+    refresh_response = client.post(f'/subscriptions/{subscription["id"]}/update')
+    assert refresh_response.status_code == 422
+    assert refresh_response.json() == {'detail': 'subscription content must not be empty'}
+    generated = client.post(f'/merge-profiles/{profile["id"]}/generate')
+    assert generated.status_code == 200
+    assert [proxy['name'] for proxy in yaml.safe_load(generated.json()['content'])['proxies']] == ['Cached']
     assert calls == 2
-
-
-def test_merge_profile_rejects_empty_remote_subscription_content(
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_fetch(self: SubscriptionFetcher) -> str:
-        if self.config.content is not None:
-            return self.config.content
-        return '  \n'
-
-    monkeypatch.setattr(SubscriptionFetcher, 'fetch', fake_fetch)
-
-    subscription_response = client.post(
-        '/subscriptions',
-        json={'name': 'empty-remote', 'url': 'https://example.com/sub'},
-    )
-    assert subscription_response.status_code == 201
-    profile_response = client.post(
-        '/merge-profiles',
-        json={
-            'name': 'empty-profile',
-            'subscription_ids': [subscription_response.json()['id']],
-        },
-    )
-    assert profile_response.status_code == 201
-
-    generate_response = client.post(f'/merge-profiles/{profile_response.json()["id"]}/generate')
-
-    assert generate_response.status_code == 422
-    assert generate_response.json() == {'detail': "subscription 'empty-remote' content must not be empty"}
+    assert client.get(f'/subscriptions/{subscription["id"]}').json()['last_updated_at'] == refreshed['last_updated_at']
 
 
 def test_subscription_source_update_clears_cached_remote_content(
@@ -1272,8 +1287,8 @@ def test_subscription_source_update_clears_cached_remote_content(
     assert profile_response.status_code == 201
     profile_id = profile_response.json()['id']
 
-    first_generate = client.post(f'/merge-profiles/{profile_id}/generate')
-    assert first_generate.status_code == 200
+    first_refresh = client.post(f'/subscriptions/{subscription_id}/update')
+    assert first_refresh.status_code == 200
 
     update_response = client.put(
         f'/subscriptions/{subscription_id}',
@@ -1281,9 +1296,15 @@ def test_subscription_source_update_clears_cached_remote_content(
     )
     assert update_response.status_code == 200
 
-    with pytest.raises(SubscriptionFetchError):
-        client.post(f'/merge-profiles/{profile_id}/generate')
-    assert calls == 2
+    for _ in range(2):
+        generated = client.post(f'/merge-profiles/{profile_id}/generate')
+        assert generated.status_code == 200
+        assert yaml.safe_load(generated.json()['content'])['proxies'] == []
+        pulled = client.get('/merge-profiles/by-name/stale-cache-profile/config')
+        assert pulled.status_code == 200
+        assert yaml.safe_load(pulled.text)['proxies'] == []
+    assert calls == 1
+    assert client.get(f'/subscriptions/{subscription_id}').json()['last_updated_at'] is None
 
 
 def test_merge_profile_accepts_composite_template(client: TestClient) -> None:
