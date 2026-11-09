@@ -1,6 +1,5 @@
 """CRUD endpoints for persisted merge profiles."""
 
-import asyncio
 import json
 from dataclasses import dataclass
 from typing import Annotated
@@ -20,12 +19,9 @@ from ...core.singbox import (
     SING_BOX_SCHEMA_VERSIONS,
     RuleSetSourceSpec,
     SingBoxArtifactStore,
-    SingBoxBinaryUnavailableError,
-    SingBoxConfigValidationError,
     SingBoxRenderer,
     SingBoxRenderError,
     SingBoxRenderResult,
-    SingBoxValidator,
 )
 from ...core.subscriptions import cached_subscription_config
 from ...core.template import TemplateProcessor
@@ -388,11 +384,6 @@ async def _render_sing_box_profile(
     request: Request,
     db: AsyncSession,
 ) -> SingBoxRenderResult:
-    validators: dict[str, SingBoxValidator] = request.app.state.sing_box_validators
-    validator = validators.get(binding.compatibility_version)
-    if validator is None:
-        message = f'sing-box validator for {binding.compatibility_version} is not configured'
-        raise SingBoxBinaryUnavailableError(message)
     store: SingBoxArtifactStore = request.app.state.sing_box_store
     renderer = SingBoxRenderer()
     specs = renderer.required_rule_sources(binding.template.content)
@@ -418,12 +409,9 @@ async def _render_sing_box_profile(
         rule_set_url,
         dropped_nodes=resolution.dropped_nodes,
     )
-    for artifact in result.rule_sets:
-        await asyncio.to_thread(validator.check_rule_set, artifact.content, store.root / 'tmp')
     if binding.compatibility_version == SING_BOX_113_VERSION:
         for artifact in result.rule_sets:
             store.publish_rule_set(artifact)
-    await asyncio.to_thread(validator.check, result.content, store.root / 'tmp')
     store.publish_config(merge_profile.public_id, result.content)
     return result
 
@@ -454,9 +442,7 @@ async def get_sing_box_profile_config(
         result = await _render_sing_box_profile(merge_profile, binding, request, db)
     except RuleCacheMissingError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except SingBoxBinaryUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except (SingBoxConfigValidationError, SingBoxRenderError, TypeError, ValueError) as exc:
+    except (SingBoxRenderError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     response_headers = {
         'X-CSM-Warning-Count': str(len(result.warnings)),

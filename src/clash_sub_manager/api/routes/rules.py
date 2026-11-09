@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,12 +14,8 @@ from ...core.rules import RuleCacheMissingError, RuleManager
 from ...core.singbox import (
     RULE_SET_VERSION,
     SING_BOX_SCHEMA_VERSIONS,
-    SingBoxArtifactStore,
-    SingBoxBinaryUnavailableError,
-    SingBoxConfigValidationError,
     SingBoxRenderer,
     SingBoxRenderError,
-    SingBoxValidator,
 )
 from ...db.models import RuleSource
 from ..dependencies import get_db_session
@@ -104,7 +100,6 @@ async def get_cached_rule_provider(rule_source_id: int, db: DbSession) -> PlainT
 async def get_sing_box_rule_provider(
     rule_source_id: int,
     behavior: Literal['classical', 'domain', 'ipcidr'],
-    request: Request,
     db: DbSession,
     compat: Annotated[str, Query()],
 ) -> Response:
@@ -113,26 +108,15 @@ async def get_sing_box_rule_provider(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f'sing-box compatibility version must be {" or ".join(SING_BOX_SCHEMA_VERSIONS)}',
         )
-    validators: dict[str, SingBoxValidator] = request.app.state.sing_box_validators
-    validator = validators.get(compat)
-    if validator is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f'sing-box validator for {compat} is not configured',
-        )
     rule_source = await db.get(RuleSource, rule_source_id)
     if rule_source is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='rule source not found')
-    store: SingBoxArtifactStore = request.app.state.sing_box_store
     try:
         content = RuleManager.cached_content(rule_source)
         artifact = await asyncio.to_thread(SingBoxRenderer.compile_rule_set, content, behavior)
-        await asyncio.to_thread(validator.check_rule_set, artifact.content, store.root / 'tmp')
     except RuleCacheMissingError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except SingBoxBinaryUnavailableError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    except (SingBoxConfigValidationError, SingBoxRenderError) as exc:
+    except SingBoxRenderError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     return Response(
         content=artifact.content,

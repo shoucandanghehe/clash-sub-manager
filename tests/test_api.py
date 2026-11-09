@@ -1,4 +1,3 @@
-import hashlib
 import json
 import pathlib
 from collections.abc import Iterator
@@ -9,7 +8,6 @@ from fastapi.testclient import TestClient
 
 from clash_sub_manager.api import create_app
 from clash_sub_manager.core import RuleManager, SubscriptionFetcher, SubscriptionFetchError
-from clash_sub_manager.core.singbox import SingBoxValidator
 
 
 @pytest.fixture
@@ -24,39 +22,8 @@ def client(tmp_path: pathlib.Path) -> Iterator[TestClient]:
 def sing_box_client(tmp_path: pathlib.Path) -> Iterator[TestClient]:
     db_path = pathlib.Path(tmp_path) / 'sing-box-api.db'
     artifact_dir = pathlib.Path(tmp_path) / 'sing-box-artifacts'
-    binary_paths = {version: tmp_path / f'sing-box-{version}' for version in ('1.13.14', '1.14.3')}
-    for version, binary_path in binary_paths.items():
-        binary_path.write_text(
-            '#!/usr/bin/env python3\n'
-            'import json\n'
-            'import pathlib\n'
-            'import sys\n'
-            'if sys.argv[1:] == ["version"]:\n'
-            f'    print("sing-box version {version}-test")\n'
-            '    raise SystemExit(0)\n'
-            'if len(sys.argv) == 4 and sys.argv[1:3] == ["check", "-c"]:\n'
-            '    json.loads(pathlib.Path(sys.argv[3]).read_text())\n'
-            '    pathlib.Path(sys.argv[0] + ".checked").write_text("checked")\n'
-            '    raise SystemExit(0)\n'
-            'if len(sys.argv) == 6 and sys.argv[1:4] == ["rule-set", "compile", "--output"]:\n'
-            '    json.loads(pathlib.Path(sys.argv[5]).read_text())\n'
-            '    pathlib.Path(sys.argv[4]).write_bytes(b"srs")\n'
-            '    raise SystemExit(0)\n'
-            'raise SystemExit(2)\n',
-            encoding='utf-8',
-        )
-        binary_path.chmod(0o755)
     app = create_app(
         db_url=f'sqlite:///{db_path}',
-        sing_box_binary=binary_paths['1.13.14'],
-        sing_box_sha256=hashlib.sha256(binary_paths['1.13.14'].read_bytes()).hexdigest(),
-        sing_box_validators=[
-            SingBoxValidator(
-                binary_paths['1.14.3'],
-                hashlib.sha256(binary_paths['1.14.3'].read_bytes()).hexdigest(),
-                compatibility_version='1.14.3',
-            ),
-        ],
         sing_box_artifact_dir=artifact_dir,
     )
     with TestClient(app) as test_client:
@@ -518,7 +485,7 @@ def test_sing_box_target_requires_matching_template_version(
     assert binding.json()['compatibility_version'] == compatibility_version
     config_url = f'/api/v1/merge-profiles/{profile["public_id"]}/targets/sing-box/config.json'
     assert client.get(config_url, params={'compat': other_version}).status_code == 422
-    assert client.get(config_url, params={'compat': compatibility_version}).status_code == 503
+    assert client.get(config_url, params={'compat': compatibility_version}).status_code == 200
 
 
 def test_sing_box_templates_cannot_use_composites(client: TestClient) -> None:
@@ -543,15 +510,13 @@ def test_sing_box_templates_cannot_use_composites(client: TestClient) -> None:
 
 
 @pytest.mark.parametrize(
-    ('schema_version', 'compatibility_version', 'other_version'),
-    [('1.13', '1.13.14', '1.14.3'), ('1.14', '1.14.3', '1.13.14')],
+    ('schema_version', 'compatibility_version'),
+    [('1.13', '1.13.14'), ('1.14', '1.14.3')],
 )
-def test_sing_box_target_returns_valid_complete_json(
+def test_sing_box_target_returns_complete_json_without_kernel(
     sing_box_client: TestClient,
-    tmp_path: pathlib.Path,
     schema_version: str,
     compatibility_version: str,
-    other_version: str,
 ) -> None:
     rule_source = sing_box_client.post(
         '/rule-sources',
@@ -655,8 +620,6 @@ def test_sing_box_target_returns_valid_complete_json(
     assert config_response.status_code == 200
     assert config_response.headers['content-type'].startswith('application/json')
     assert config_response.headers['x-csm-warning-count'] == '1'
-    assert (tmp_path / f'sing-box-{compatibility_version}.checked').is_file()
-    assert not (tmp_path / f'sing-box-{other_version}.checked').exists()
     config = config_response.json()
     node_outbounds = [outbound for outbound in config['outbounds'] if outbound['type'] not in {'selector', 'direct'}]
     assert [outbound['tag'] for outbound in node_outbounds] == ['SS Obfs', 'Trojan Secure', 'AnyTLS']
@@ -677,37 +640,6 @@ def test_sing_box_target_returns_valid_complete_json(
     rule_set_response = sing_box_client.get(rule_set['url'])
     assert rule_set_response.status_code == 200
     assert rule_set_response.json() == {'version': 4, 'rules': [{'domain_suffix': ['example.com']}]}
-
-
-@pytest.mark.usefixtures('sing_box_client')
-def test_sing_box_114_target_never_falls_back_to_113_validator(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv('CLASH_SUB_MANAGER_SING_BOX_114_BINARY', raising=False)
-    monkeypatch.delenv('CLASH_SUB_MANAGER_SING_BOX_114_SHA256', raising=False)
-    binary_path = tmp_path / 'sing-box-1.13.14'
-    app = create_app(
-        db_url=f'sqlite:///{tmp_path / "legacy-validator.db"}',
-        sing_box_binary=binary_path,
-        sing_box_sha256=hashlib.sha256(binary_path.read_bytes()).hexdigest(),
-        sing_box_artifact_dir=tmp_path / 'legacy-validator-artifacts',
-    )
-    with TestClient(app) as legacy_client:
-        profile = _create_sing_box_target(
-            legacy_client,
-            name='missing-114-validator',
-            subscription_content='trojan://secret@example.com:443#Versioned',
-            template_document=_minimal_sing_box_template(),
-            compatibility_version='1.14.3',
-        )
-        response = legacy_client.get(
-            f'/api/v1/merge-profiles/{profile["public_id"]}/targets/sing-box/config.json',
-            params={'compat': '1.14.3'},
-        )
-    assert response.status_code == 503
-    assert response.json()['detail'] == 'sing-box validator for 1.14.3 is not configured'
-    assert not (tmp_path / 'sing-box-1.13.14.checked').exists()
 
 
 def test_sing_box_client_pull_uses_cached_subscription(

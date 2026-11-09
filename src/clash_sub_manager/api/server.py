@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .. import __version__
-from ..core.singbox import SING_BOX_113_VERSION, SING_BOX_114_VERSION, SingBoxArtifactStore, SingBoxValidator
+from ..core.singbox import SingBoxArtifactStore
 from ..core.updates import run_auto_updates
 from ..db import create_engine, default_db_path, default_db_url, init_db, normalize_async_db_url
 from .routes import api_router
@@ -55,12 +55,9 @@ def _build_lifespan(db_url: str) -> Callable[[FastAPI], AbstractAsyncContextMana
 def create_app(
     *,
     db_url: str | None = None,
-    sing_box_binary: str | Path | None = None,
-    sing_box_sha256: str | None = None,
-    sing_box_validators: Sequence[SingBoxValidator] = (),
     sing_box_artifact_dir: str | Path | None = None,
 ) -> FastAPI:
-    """Create the app with independently pinned sing-box 1.13 and 1.14 validators."""
+    """Create the application instance."""
 
     normalized_db_url = normalize_async_db_url(db_url or default_db_url())
     app = FastAPI(title='Clash Sub Manager', version=__version__, lifespan=_build_lifespan(normalized_db_url))
@@ -70,22 +67,6 @@ def create_app(
         or default_db_path().parent / 'sing-box'
     )
     app.state.sing_box_store = SingBoxArtifactStore(artifact_dir)
-    validators = {validator.compatibility_version: validator for validator in sing_box_validators}
-    for version, binary, digest in (
-        (
-            SING_BOX_113_VERSION,
-            sing_box_binary or os.environ.get('CLASH_SUB_MANAGER_SING_BOX_BINARY'),
-            sing_box_sha256 or os.environ.get('CLASH_SUB_MANAGER_SING_BOX_SHA256'),
-        ),
-        (
-            SING_BOX_114_VERSION,
-            os.environ.get('CLASH_SUB_MANAGER_SING_BOX_114_BINARY'),
-            os.environ.get('CLASH_SUB_MANAGER_SING_BOX_114_SHA256'),
-        ),
-    ):
-        if version not in validators and binary is not None and digest:
-            validators[version] = SingBoxValidator(Path(binary), digest, compatibility_version=version)
-    app.state.sing_box_validators = validators
     app.include_router(api_router)
     webui_dir = _resolve_webui_dir()
     if webui_dir is not None:

@@ -5,9 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
-import subprocess
 import tempfile
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -30,22 +28,6 @@ _MAX_PORT = 65535
 
 class SingBoxRenderError(ValueError):
     """Raised when a native sing-box template cannot be rendered safely."""
-
-
-class SingBoxBinaryUnavailableError(RuntimeError):
-    """Raised when the configured sing-box validator is missing or untrusted."""
-
-
-class SingBoxConfigValidationError(ValueError):
-    """Raised when sing-box rejects a rendered configuration."""
-
-
-def _raise_binary_unavailable(message: str) -> NoReturn:
-    raise SingBoxBinaryUnavailableError(message)
-
-
-def _raise_config_validation_error(message: str) -> NoReturn:
-    raise SingBoxConfigValidationError(message)
 
 
 def _raise_render_error(message: str, cause: Exception | None = None) -> NoReturn:
@@ -707,7 +689,7 @@ class SingBoxRenderer:
 
 
 class SingBoxArtifactStore:
-    """Publish immutable rule sets and the latest validated profile snapshot atomically."""
+    """Publish immutable rule sets and the latest profile snapshot atomically."""
 
     def __init__(self, root: Path):
         self.root = root
@@ -749,91 +731,6 @@ class SingBoxArtifactStore:
             temporary_path.unlink(missing_ok=True)
 
 
-class SingBoxValidator:
-    """Verify a pinned sing-box binary and validate every published configuration."""
-
-    def __init__(
-        self,
-        binary: Path,
-        expected_sha256: str,
-        *,
-        compatibility_version: str = SING_BOX_113_VERSION,
-    ):
-        self.binary = binary
-        self.expected_sha256 = expected_sha256.lower()
-        self.compatibility_version = compatibility_version
-        self._verified = False
-        self._lock = threading.Lock()
-
-    def _run(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
-        command = [str(self.binary), *arguments]
-        return subprocess.run(  # noqa: S603 - the executable is verified by path, version, and SHA-256.
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-
-    def check(self, content: bytes, temporary_directory: Path) -> None:
-        self._verify_binary()
-        temporary_directory.mkdir(parents=True, exist_ok=True)
-        file_descriptor, temporary_name = tempfile.mkstemp(suffix='.json', dir=temporary_directory)
-        config_path = Path(temporary_name)
-        try:
-            with os.fdopen(file_descriptor, 'wb') as config_file:
-                config_file.write(content)
-                config_file.flush()
-                os.fsync(config_file.fileno())
-            result = self._run(['check', '-c', str(config_path)])
-            if result.returncode != 0:
-                diagnostic = (result.stderr or result.stdout).strip() or f'exit code {result.returncode}'
-                _raise_config_validation_error(f'sing-box check failed: {diagnostic}')
-        finally:
-            config_path.unlink(missing_ok=True)
-
-    def check_rule_set(self, content: bytes, temporary_directory: Path) -> None:
-        self._verify_binary()
-        temporary_directory.mkdir(parents=True, exist_ok=True)
-        source_descriptor, source_name = tempfile.mkstemp(suffix='.json', dir=temporary_directory)
-        source_path = Path(source_name)
-        output_path = source_path.with_suffix('.srs')
-        try:
-            with os.fdopen(source_descriptor, 'wb') as source_file:
-                source_file.write(content)
-                source_file.flush()
-                os.fsync(source_file.fileno())
-            result = self._run(
-                [
-                    'rule-set',
-                    'compile',
-                    '--output',
-                    str(output_path),
-                    str(source_path),
-                ]
-            )
-            if result.returncode != 0:
-                diagnostic = (result.stderr or result.stdout).strip() or f'exit code {result.returncode}'
-                _raise_config_validation_error(f'sing-box rule-set compile failed: {diagnostic}')
-        finally:
-            source_path.unlink(missing_ok=True)
-            output_path.unlink(missing_ok=True)
-
-    def _verify_binary(self) -> None:
-        with self._lock:
-            if self._verified:
-                return
-            if not self.binary.is_file():
-                _raise_binary_unavailable(f'sing-box binary not found: {self.binary}')
-            digest = hashlib.sha256(self.binary.read_bytes()).hexdigest()
-            if digest != self.expected_sha256:
-                _raise_binary_unavailable('sing-box binary SHA-256 does not match configured digest')
-            result = self._run(['version'])
-            version_output = f'{result.stdout}\n{result.stderr}'
-            if result.returncode != 0 or self.compatibility_version not in version_output:
-                _raise_binary_unavailable(f'sing-box binary version must contain {self.compatibility_version}')
-            self._verified = True
-
-
 __all__ = [
     'RULE_SET_VERSION',
     'SING_BOX_113_VERSION',
@@ -842,10 +739,7 @@ __all__ = [
     'RuleSetArtifact',
     'RuleSetSourceSpec',
     'SingBoxArtifactStore',
-    'SingBoxBinaryUnavailableError',
-    'SingBoxConfigValidationError',
     'SingBoxRenderError',
     'SingBoxRenderResult',
     'SingBoxRenderer',
-    'SingBoxValidator',
 ]
