@@ -9,12 +9,18 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, NoReturn, cast
 
 import yaml
 
 from ..models.proxy import AnyTLSNode, Hysteria2Node, ProxyNodeModel, ShadowsocksNode, TrojanNode
+
+try:
+    from yaml import CSafeLoader as SafeLoader
+except ImportError:
+    from yaml import SafeLoader
 
 SING_BOX_113_VERSION = '1.13.14'
 SING_BOX_114_VERSION = '1.14.3'
@@ -493,9 +499,11 @@ class SingBoxRenderer:
         return int(amount)
 
     @staticmethod
+    @lru_cache(maxsize=32)
     def compile_rule_set(content: str, behavior: str) -> RuleSetArtifact:
+        """Reuse compiled rules across config rendering and downloads until the source changes."""
         try:
-            document = yaml.safe_load(content)
+            document = yaml.load(content, Loader=SafeLoader)
         except yaml.YAMLError as exc:
             _raise_render_error('rule source must be valid YAML', exc)
         entries = document.get('payload') if isinstance(document, dict) else document

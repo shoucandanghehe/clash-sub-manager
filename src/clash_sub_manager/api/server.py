@@ -7,6 +7,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppres
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -61,6 +62,7 @@ def create_app(
 
     normalized_db_url = normalize_async_db_url(db_url or default_db_url())
     app = FastAPI(title='Clash Sub Manager', version=__version__, lifespan=_build_lifespan(normalized_db_url))
+    app.add_middleware(GZipMiddleware, compresslevel=1)
     artifact_dir = Path(
         sing_box_artifact_dir
         or os.environ.get('CLASH_SUB_MANAGER_SING_BOX_ARTIFACT_DIR')

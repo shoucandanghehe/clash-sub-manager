@@ -1,5 +1,6 @@
 """CRUD endpoints for persisted merge profiles."""
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Annotated
@@ -402,7 +403,8 @@ async def _render_sing_box_profile(
             ).include_query_params(compat=binding.compatibility_version),
         )
 
-    result = renderer.render(
+    result = await asyncio.to_thread(
+        renderer.render,
         binding.template.content,
         resolution.nodes,
         {name: source.content for name, source in sources.items()},
